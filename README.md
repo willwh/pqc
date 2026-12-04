@@ -10,6 +10,8 @@ move to post-quantum cryptography (PQC):
 - **`apache-tls-hardening.yml`, `nginx-tls-hardening.yml`**: Ansible playbooks that
   apply a hardened, PQ-ready TLS config to Apache httpd or nginx, roll back
   automatically if anything goes wrong, and then audit the result with the scanner.
+- **`windows/`**: the same policy for IIS and SChannel on Windows Server 2019-2025,
+  as a PowerShell script for one server and a Group Policy builder for many.
 
 ## Why
 
@@ -39,6 +41,7 @@ pqc/
 ├── inventory/example.yml                 # example Ansible inventory
 ├── examples/targets.csv                  # example scanner input
 ├── compose.yaml, lab/                    # local lab: 4 web servers + Ansible (docker or podman)
+├── windows/                              # IIS / SChannel: PowerShell script, GPO builder, Pester tests
 ├── tests/                                # podman integration tests
 └── LICENSE                               # Apache-2.0
 ```
@@ -280,6 +283,103 @@ running the scanner from the host. Other base images: set `EL_IMAGE` (for exampl
 
 The web server containers run systemd and are privileged. Keep the lab on a
 workstation, not on a shared host.
+
+## Windows Server and IIS
+
+IIS doesn't have its own TLS settings: it uses SChannel, the Windows TLS stack,
+whose protocols, cipher suites and key-exchange groups are set machine-wide in the
+registry. `windows/` sets them to the same policy as the Linux playbooks:
+
+| Script | For |
+|---|---|
+| `windows/Set-PqcTls.ps1` | one server, run locally (elevated) |
+| `windows/New-PqcTlsGpo.ps1` | domain-joined servers: builds a GPO with the same settings |
+
+What each Windows Server version gets:
+
+| | Server 2019 | Server 2022 | Server 2025 |
+|---|---|---|---|
+| `hardened` (default) | not possible (no TLS 1.3) | TLS 1.3 only | TLS 1.3 only |
+| `compat` | TLS 1.2 | TLS 1.2 + 1.3 | TLS 1.2 + 1.3 |
+| Hybrid ML-KEM groups first | no | no | yes, with the July 14, 2026 update ([KB5099536](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/windows-tls-1-3-and-post-quantum-crypto-faq/4556389)) or later |
+
+Both profiles turn off SSL 2/3 and TLS 1.0/1.1 on the server side and allow
+forward-secret AEAD suites only (`TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`
+and the ECDHE-ECDSA/RSA AES-GCM suites). The group order is `x25519_mlkem768`,
+`secp256r1_mlkem768`, `secp384r1_mlkem1024`, `curve25519`, `NistP256`, `NistP384`.
+Windows ships the ML-KEM groups turned off; this turns them on
+([Microsoft: TLS supported groups](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-supported-groups-in-windows-11-24h2-and-later)).
+Only TLS 1.3 can use them.
+
+### One server
+
+```powershell
+.\windows\Set-PqcTls.ps1 -WhatIf                 # show what would change
+.\windows\Set-PqcTls.ps1                         # apply 'hardened', then restart
+.\windows\Set-PqcTls.ps1 -TlsProfile compat -Restart
+.\windows\Set-PqcTls.ps1 -Restore C:\ProgramData\pqc\tls-backup-<timestamp>.json
+```
+
+SChannel settings apply to **everything** on the server that accepts TLS, not just
+IIS: RDP, WinRM over HTTPS, SQL Server, AD FS, LDAPS, Exchange. Before changing
+anything the script:
+
+- looks for those services. With `hardened` (server-side TLS 1.2 off) it **stops**
+  if any is running, unless you pass `-Force` after checking that their clients
+  can do TLS 1.3. `compat` keeps TLS 1.2 and is the safe first step.
+- warns if a GPO already sets the cipher suite or curve order, because that
+  overrides local settings.
+- warns about IIS bindings with "Disable TLS 1.3 over TCP" set, which get no TLS 1.3
+  and so no post-quantum key exchange.
+- saves the current value of everything it will change to a JSON file in
+  `C:\ProgramData\pqc\`. `-Restore` puts those values back, and removes the ones
+  that didn't exist before.
+
+The changes take effect after a restart (`-Restart` does it if anything changed).
+The TLS 1.2 cipher suites stay in the list even with `hardened`, because the list
+also covers the server's own outbound connections. Protocols are changed for the
+server side only.
+
+Then check every site from another machine with `tls_audit.py`, as for Linux.
+
+### Many servers (Group Policy)
+
+```powershell
+# On a machine with RSAT Group Policy Management Tools:
+.\windows\New-PqcTlsGpo.ps1 -OSVersion 2025 -WhatIf
+.\windows\New-PqcTlsGpo.ps1 -OSVersion 2025                 # "PQC TLS - Windows Server 2025 (hardened)"
+.\windows\New-PqcTlsGpo.ps1 -OSVersion 2022 -TlsProfile compat
+```
+
+The settings differ by Windows version, so make one GPO per version. Each is
+created **unlinked**, and the script prints a WMI filter that limits it to its
+version (for example `SELECT * FROM Win32_OperatingSystem WHERE BuildNumber =
+"26100" AND ProductType <> "1"`). Add the filter in GPMC and test on one server
+(`gpupdate /force`, restart, `tls_audit.py`) before linking it more widely, or link
+it with `-LinkTarget <OU DN>`. Use `-NoPq` for 2025 servers without the July 2026
+update. Running the script again updates the GPO.
+
+The cipher suite and curve order use the standard *SSL Configuration Settings*
+policies. The protocol on/off values have no policy setting, so they're written as
+registry values under `SCHANNEL\Protocols`. Unlike policies, those stay on a server
+if the GPO is unlinked; to undo them, use `Set-PqcTls.ps1 -Restore` or a GPO that
+sets the values you want. The script doesn't check for conflicting services across
+the targeted servers, so run `Set-PqcTls.ps1 -WhatIf` on a representative few first.
+
+### Tests
+
+The Pester tests fake the registry, services and Group Policy cmdlets, so they run
+on any OS. They check the script logic, not SChannel itself, so validate on a real
+server before relying on it.
+
+```sh
+windows/tests/run.sh                         # in a PowerShell container (podman or docker)
+pwsh windows/tests/Invoke-Tests.ps1          # with a local pwsh, on Windows, Linux or macOS
+```
+
+The `windows` GitHub Actions workflow also runs them on a Windows Server runner
+under both Windows PowerShell 5.1 and PowerShell 7, plus a `-WhatIf` run against the
+runner's real registry.
 
 ## Sites behind a CDN
 
