@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# Check the settings against the server's own OpenSSL *before* touching any config.
+# Web servers don't always reject bad names at config-test time: Apache's
+# configtest passes an unknown SSLOpenSSLConfCmd group, then dies on reload.
+- name: Check tls_profile is known
+  ansible.builtin.assert:
+    that: _tls_profile in _tls_profiles
+    fail_msg: "Unknown tls_profile '{{ _tls_profile }}'; use one of: {{ _tls_profiles | join(', ') }}"
+    quiet: true
+
+- name: Check settings are valid
+  ansible.builtin.assert:
+    that:
+      - _tls_protocols | length > 0
+      - _tls_protocols | difference(['TLSv1.2', 'TLSv1.3']) | length == 0
+      - "'TLSv1.3' not in _tls_protocols or _tls13_ciphersuites | length > 0"
+      - _tls_groups | length > 0
+    fail_msg: >-
+      Invalid TLS settings: profile={{ _tls_profile }} protocols={{ _tls_protocols }}
+      (protocols must be TLSv1.2 and/or TLSv1.3; TLS 1.3 needs at least one suite; groups must not be empty)
+    quiet: true
+
+- name: Check OpenSSL is new enough for ML-KEM (>= 3.5)
+  ansible.builtin.command: openssl version
+  register: _tls_openssl
+  changed_when: false
+  failed_when: >-
+    (_tls_openssl.stdout.split()[1] | regex_replace('[^0-9.].*$', '')) is version('3.5', '<')
+
+- name: List key-exchange groups OpenSSL supports
+  ansible.builtin.command: openssl list -tls-groups
+  register: _tls_openssl_groups
+  changed_when: false
+
+- name: Check every key-exchange group is known to OpenSSL
+  ansible.builtin.assert:
+    that: _tls_unknown_groups | length == 0
+    fail_msg: "Unknown to this server's OpenSSL: {{ _tls_unknown_groups | join(', ') }}"
+    quiet: true
+  vars:
+    _tls_unknown_groups: >-
+      {{ _tls_groups | map('lower')
+         | difference(_tls_openssl_groups.stdout | trim | lower | split(':')) }}
+
+- name: Check every TLS 1.3 cipher suite is known to OpenSSL
+  ansible.builtin.command:
+    argv: [openssl, ciphers, -s, -tls1_3, -ciphersuites, "{{ item }}"]
+  loop: "{{ _tls13_ciphersuites }}"
+  changed_when: false
+  when: "'TLSv1.3' in _tls_protocols"
+
+- name: Check every TLS 1.2 cipher is known to OpenSSL
+  ansible.builtin.command:
+    argv: [openssl, ciphers, "{{ item }}"]
+  loop: "{{ _tls12_ciphers }}"
+  changed_when: false
+  when: "'TLSv1.2' in _tls_protocols"

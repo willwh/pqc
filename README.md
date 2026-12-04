@@ -7,8 +7,9 @@ move to post-quantum cryptography (PQC):
   cipher suites and key-exchange groups (including ML-KEM) a server accepts, then
   grades the result against a hardening profile. Pure Python standard library, so
   it runs anywhere Python 3.9+ runs, including Windows, with no OpenSSL binary needed.
-- **`apache-tls-hardening.yml`**: an Ansible playbook that applies a hardened,
-  PQ-ready TLS config to Apache httpd and then audits the result with the scanner.
+- **`apache-tls-hardening.yml`, `nginx-tls-hardening.yml`**: Ansible playbooks that
+  apply a hardened, PQ-ready TLS config to Apache httpd or nginx, roll back
+  automatically if anything goes wrong, and then audit the result with the scanner.
 
 ## Why
 
@@ -30,11 +31,15 @@ them on for a public site costs nothing in compatibility.
 ```
 pqc/
 ├── tools/tls_audit.py                    # the scanner
-├── LICENSE                               # Apache-2.0
-├── apache-tls-hardening.yml              # Ansible playbook for Apache httpd
-├── templates/apache-tls-hardening.conf.j2
+├── apache-tls-hardening.yml              # playbook for Apache httpd
+├── nginx-tls-hardening.yml               # playbook for nginx
+├── vars/tls.yml                          # shared settings and profiles
+├── tasks/                                # shared validation and audit tasks
+├── templates/                            # Apache and nginx config templates
 ├── inventory/example.yml                 # example Ansible inventory
-└── examples/targets.csv                  # example scanner input
+├── examples/targets.csv                  # example scanner input
+├── tests/                                # podman integration tests
+└── LICENSE                               # Apache-2.0
 ```
 
 ## tls_audit.py
@@ -150,28 +155,27 @@ completes a handshake.
   probed fully, but its certificate details will be missing.
 - Each target takes about 50 to 150 connections. **Only scan systems you are authorised to test.**
 
-## apache-tls-hardening.yml
+## Hardening playbooks (Apache and nginx)
 
-Writes `/etc/apache2/conf-available/tls-hardening.conf`, enables it with
-`a2enconf`, checks the config, reloads Apache, and then audits each site with
-`tls_audit.py` from the control node. The config applies server-wide, so every
-vhost inherits it unless the vhost sets its own `SSLProtocol`, `SSLCipherSuite` or
-`SSLOpenSSLConfCmd`. Certbot's `options-ssl-apache.conf` sets these, so check for
-vhosts that `Include` it.
+Two Ansible playbooks apply the same TLS policy to Debian/Ubuntu servers, then audit
+every site with `tls_audit.py` from the control node:
 
-Requirements: Debian or Ubuntu with the `apache2` package layout, Apache 2.4.36 or
-later, and **OpenSSL 3.5 or later** on the server. The playbook checks the OpenSSL
-version and stops if it's too old.
+| Playbook | Inventory group | Writes |
+|---|---|---|
+| `apache-tls-hardening.yml` | `apache` | `/etc/apache2/conf-available/tls-hardening.conf`, enabled with `a2enconf` |
+| `nginx-tls-hardening.yml` | `nginx` | `/etc/nginx/conf.d/tls-hardening.conf`, and comments out the `ssl_*` lines in `nginx.conf` that would otherwise be duplicates |
+
+Requirements on the server: Debian or Ubuntu package layout, systemd, **OpenSSL 3.5
+or later**, and Apache 2.4.36+ or nginx 1.19.4+. On the control node: ansible-core
+and Python 3.9+.
 
 ```sh
 cp inventory/example.yml inventory/prod.yml   # then edit
 ansible-playbook -i inventory/prod.yml apache-tls-hardening.yml -K
+ansible-playbook -i inventory/prod.yml nginx-tls-hardening.yml -K
 ```
 
-If `apache2ctl configtest` fails, the playbook disables the new config again and
-stops without reloading, so the running server is never affected.
-
-With the default `hardened` profile it produces:
+With the default `hardened` profile, Apache gets:
 
 ```apache
 <IfModule ssl_module>
@@ -183,32 +187,63 @@ With the default `hardened` profile it produces:
 </IfModule>
 ```
 
-### Variables
-
-Set them in inventory (group or host vars) or with `-e`. All are optional.
-
-| Variable | Default | |
-|---|---|---|
-| `apache_tls_hosts` | `webservers` | inventory group or pattern to run against (`-e` only) |
-| `apache_tls_profile` | `hardened` | `hardened` (TLS 1.3 only) or `compat` (adds TLS 1.2 with AEAD ciphers) |
-| `apache_tls_protocols` | from profile | e.g. `[TLSv1.2, TLSv1.3]` |
-| `apache_tls13_ciphersuites` | AES-256-GCM, ChaCha20, AES-128-GCM | in server preference order |
-| `apache_tls12_ciphers` | from profile | OpenSSL names, used only if TLS 1.2 is enabled |
-| `apache_tls_groups` | `X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1` | key-exchange groups in preference order |
-| `apache_tls_verify` | `true` | run the audit after applying |
-| `apache_tls_verify_sites` | `[inventory_hostname]` | hostnames to audit on this server |
-| `apache_tls_verify_connect` | `ansible_host` | address the audit connects to |
-
-### Other servers
-
-The same settings for **nginx** (built against OpenSSL 3.5 or later):
+and nginx gets:
 
 ```nginx
 ssl_protocols TLSv1.3;
-ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:secp256r1:secp384r1;
 ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;
+ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:secp256r1:secp384r1;
 ssl_prefer_server_ciphers on;
 ssl_session_tickets off;
+```
+
+The settings apply server-wide. A vhost or server block that sets its own TLS
+directives overrides them, and certbot's `options-ssl-apache.conf` and
+`options-ssl-nginx.conf` do exactly that. The playbooks list any such files they
+find. Remove the directives from those files, or the audit will fail for those sites.
+
+### Safety
+
+- **Before any change**, every protocol, cipher suite, cipher and group name is
+  checked against the server's own OpenSSL. This matters because Apache's
+  `configtest` accepts an unknown `SSLOpenSSLConfCmd Groups` name, and then
+  Apache **dies on reload**.
+- **After the reload**, the playbook checks that the service is still running. If the
+  config test, the reload or that check fails, the previous files are restored (or
+  the new one removed), the service is restarted, and the play fails.
+- Re-running the playbook with no setting changes changes nothing and doesn't reload.
+
+`--skip-tags validate` skips the name checks. The test suite uses it to exercise the
+rollback.
+
+### Variables
+
+Set them in inventory (group or host vars) or with `-e`. All are optional and apply
+to both playbooks.
+
+| Variable | Default | |
+|---|---|---|
+| `tls_hosts` | `apache` / `nginx` | inventory group or pattern to run against (`-e` only) |
+| `tls_profile` | `hardened` | `hardened` (TLS 1.3 only) or `compat` (adds TLS 1.2 with AEAD ciphers) |
+| `tls_protocols` | from profile | e.g. `[TLSv1.2, TLSv1.3]` |
+| `tls13_ciphersuites` | AES-256-GCM, ChaCha20, AES-128-GCM | in server preference order |
+| `tls12_ciphers` | from profile | OpenSSL names, used only if TLS 1.2 is enabled |
+| `tls_groups` | `X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1` | key-exchange groups in preference order |
+| `tls_verify` | `true` | audit the sites after applying |
+| `tls_verify_sites` | `[inventory_hostname]` | hostnames (optionally `:port`) to audit on this server |
+| `tls_verify_connect` | `ansible_host` | address the audit connects to |
+
+### Tests
+
+`tests/run.sh` builds Ubuntu 26.04 + systemd containers with Apache and nginx,
+runs both playbooks against them, and checks each result with `tls_audit.py`. It
+covers both profiles, idempotence, validation, and rollback on a fresh server and
+on an already-hardened one. It needs podman (rootless is fine), ansible-core and
+Python 3:
+
+```sh
+tests/run.sh            # 36 checks; containers are removed afterwards
+KEEP=1 tests/run.sh     # leave them running on 127.0.0.1:8443 (Apache) and :9443 (nginx)
 ```
 
 ## Sites behind a CDN

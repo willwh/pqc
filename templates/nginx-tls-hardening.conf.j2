@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+# Server-wide (http{} level) TLS hardening (post-quantum). Every server block
+# inherits this unless it sets its own ssl_protocols / ssl_ciphers /
+# ssl_ecdh_curve / ssl_conf_command. Needs nginx >= 1.19.4 built with
+# OpenSSL >= 3.5 for the ML-KEM hybrid groups.
+# Verify with: python3 tools/tls_audit.py https://<site>
+
+ssl_protocols {{ _tls_protocols | join(' ') }};
+{% if 'TLSv1.3' in _tls_protocols %}
+ssl_conf_command Ciphersuites {{ _tls13_ciphersuites | join(':') }};
+{% endif %}
+{% if _tls12_ciphers | length > 0 %}
+ssl_ciphers {{ _tls12_ciphers | join(':') }};
+{% endif %}
+
+# Key exchange: hybrid ML-KEM first, classical ECDHE only as fallback for old clients.
+ssl_ecdh_curve {{ _tls_groups | join(':') }};
+
+# Use the server's order above (so PQ groups win even if a client lists X25519 first).
+ssl_prefer_server_ciphers on;
+ssl_session_tickets off;

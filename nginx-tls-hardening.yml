@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+# Post-quantum TLS hardening for nginx (Debian/Ubuntu layout), then an audit of
+# each site from the control node with tools/tls_audit.py.
+#
+#   ansible-playbook -i inventory/example.yml nginx-tls-hardening.yml -K
+#   ansible-playbook -i inventory/example.yml nginx-tls-hardening.yml -K -e tls_profile=compat
+#
+# Runs against the "nginx" inventory group (override with -e tls_hosts=...).
+# Writes /etc/nginx/conf.d/tls-hardening.conf (http{} level) and comments out the
+# ssl_* lines Debian/Ubuntu ship in nginx.conf, which would otherwise be duplicates.
+# All settings: see README.md.
+- name: Harden nginx TLS
+  hosts: "{{ tls_hosts | default('nginx') }}"
+  become: true
+  gather_facts: false
+  vars_files:
+    - vars/tls.yml
+  vars:
+    _nginx_conf: /etc/nginx/conf.d/tls-hardening.conf
+    _nginx_main: /etc/nginx/nginx.conf
+    _nginx_directives: protocols|prefer_server_ciphers|ciphers|ecdh_curve|session_tickets|conf_command
+
+  tasks:
+    - name: Validate settings
+      ansible.builtin.import_tasks: tasks/validate.yml
+      tags: [validate]
+
+    - name: Check nginx is new enough for ssl_conf_command (>= 1.19.4)
+      ansible.builtin.command: nginx -v
+      register: _nginx_version
+      changed_when: false
+      failed_when: >-
+        (_nginx_version.stderr | regex_search('nginx/[0-9.]+') | default('nginx/0', true)
+         | split('/') | last) is version('1.19.4', '<')
+
+    - name: Check conf.d is included from nginx.conf
+      ansible.builtin.command:
+        argv: [grep, -qE, '^\s*include\s+/etc/nginx/conf\.d/\*\.conf', "{{ _nginx_main }}"]
+      changed_when: false
+
+    - name: Find server blocks that override the http-level TLS settings
+      ansible.builtin.command:
+        argv: [grep, -rlE, '^\s*(ssl_({{ _nginx_directives }})|include\s.*options-ssl-nginx)\b',
+               /etc/nginx/sites-enabled/, /etc/nginx/conf.d/]
+      register: _nginx_overrides
+      changed_when: false
+      failed_when: _nginx_overrides.rc > 1
+
+    - name: Warn about overriding server blocks
+      ansible.builtin.debug:
+        msg: >-
+          These files set their own TLS directives, which take precedence over
+          tls-hardening.conf: {{ _nginx_overrides.stdout_lines | difference([_nginx_conf]) | join(', ') }}
+      when: _nginx_overrides.stdout_lines | difference([_nginx_conf]) | length > 0
+
+    - name: Apply TLS hardening config
+      block:
+        - name: Comment out http-level ssl_* lines in nginx.conf (moved to tls-hardening.conf)
+          ansible.builtin.replace:
+            path: "{{ _nginx_main }}"
+            regexp: '^(\s*)(ssl_(?:{{ _nginx_directives }})\b.*)$'
+            replace: '\1# \2  # pqc: set in conf.d/tls-hardening.conf'
+            backup: true
+          register: _nginx_main_edit
+
+        - name: Deploy tls-hardening.conf
+          ansible.builtin.template:
+            src: templates/nginx-tls-hardening.conf.j2
+            dest: "{{ _nginx_conf }}"
+            mode: "0644"
+            backup: true
+          register: _nginx_tpl
+
+        - name: Test nginx config
+          ansible.builtin.command: nginx -t
+          changed_when: false
+
+        - name: Reload nginx
+          ansible.builtin.systemd_service:
+            name: nginx
+            state: reloaded
+          when: _nginx_tpl is changed or _nginx_main_edit is changed
+
+        - name: Check nginx is still running
+          ansible.builtin.command: systemctl is-active nginx
+          register: _nginx_active
+          changed_when: false
+          retries: 5
+          delay: 1
+          until: _nginx_active.rc == 0
+
+      rescue:
+        - name: Restore the previous nginx.conf
+          ansible.builtin.copy:
+            src: "{{ _nginx_main_edit.backup_file }}"
+            dest: "{{ _nginx_main }}"
+            remote_src: true
+            mode: "0644"
+          when: _nginx_main_edit.backup_file is defined
+
+        - name: Restore the previous tls-hardening.conf
+          ansible.builtin.copy:
+            src: "{{ _nginx_tpl.backup_file }}"
+            dest: "{{ _nginx_conf }}"
+            remote_src: true
+            mode: "0644"
+          when: _nginx_tpl.backup_file is defined
+
+        - name: Remove tls-hardening.conf (it didn't exist before)
+          ansible.builtin.file:
+            path: "{{ _nginx_conf }}"
+            state: absent
+          when: _nginx_tpl.backup_file is not defined
+
+        - name: Restart nginx with the previous config
+          ansible.builtin.systemd_service:
+            name: nginx
+            state: restarted
+
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: >-
+              Applying the TLS config failed, so the previous config was restored and
+              nginx restarted. Check the task output above for the cause.
+
+    - name: Audit
+      ansible.builtin.include_tasks: tasks/audit.yml
+      when: _tls_verify

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Audit each site from the control node with tools/tls_audit.py.
+- name: Audit sites with tls_audit.py
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ playbook_dir }}/tools/tls_audit.py"
+      - "{{ item }}"
+      - --connect
+      - "{{ _tls_verify_connect }}"
+      - --profile
+      - "{{ _tls_profile }}"
+      - --no-color
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  failed_when: false
+  loop: "{{ _tls_verify_sites }}"
+  register: _tls_audit
+
+- name: Show audit
+  ansible.builtin.debug:
+    msg: "{{ item.stdout_lines }}"
+  loop: "{{ _tls_audit.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  failed_when: item.rc != 0

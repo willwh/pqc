@@ -5,7 +5,7 @@
 # Verify with: python3 tools/tls_audit.py https://<site>
 
 <IfModule ssl_module>
-    SSLProtocol -all {{ _protocols | map('regex_replace', '^', '+') | join(' ') }}
+    SSLProtocol -all {{ _tls_protocols | map('regex_replace', '^', '+') | join(' ') }}
 
     SSLCipherSuite TLSv1.3 {{ _tls13_ciphersuites | join(':') }}
 {% if _tls12_ciphers | length > 0 %}
@@ -13,7 +13,7 @@
 {% endif %}
 
     # Key exchange: hybrid ML-KEM first, classical ECDHE only as fallback for old clients.
-    SSLOpenSSLConfCmd Groups {{ _groups | join(':') }}
+    SSLOpenSSLConfCmd Groups {{ _tls_groups | join(':') }}
 
     # Use the server's order above (so PQ groups win even if a client lists X25519 first).
     SSLHonorCipherOrder on

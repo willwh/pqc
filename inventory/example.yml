@@ -1,24 +1,25 @@
 # Example inventory. Copy it (e.g. to inventory/prod.yml) and edit.
 #
 #   ansible-playbook -i inventory/prod.yml apache-tls-hardening.yml -K
+#   ansible-playbook -i inventory/prod.yml nginx-tls-hardening.yml -K
 #
 # All variables are optional; the values shown are the defaults unless noted.
 all:
+  vars:
+    # hardened = TLS 1.3 only (recommended); compat = TLS 1.2 + 1.3, AEAD ciphers only
+    tls_profile: hardened
+
+    # Audit each site from the control node after the change (needs Python 3.9+ locally).
+    tls_verify: true
+
+    # Uncomment to override the profile's settings:
+    # tls_protocols: [TLSv1.3]
+    # tls13_ciphersuites: [TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256]
+    # tls12_ciphers: []
+    # tls_groups: [X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]
+
   children:
-    webservers:
-      vars:
-        # hardened = TLS 1.3 only (recommended); compat = TLS 1.2 + 1.3, AEAD ciphers only
-        apache_tls_profile: hardened
-
-        # Audit each site from the control node after the change (needs Python 3.9+ locally).
-        apache_tls_verify: true
-
-        # Uncomment to override the profile's settings:
-        # apache_tls_protocols: [TLSv1.3]
-        # apache_tls13_ciphersuites: [TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256]
-        # apache_tls12_ciphers: []
-        # apache_tls_groups: [X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]
-
+    apache:
       hosts:
         # A server reached by its DNS name, hosting one site.
         www.example.com:
@@ -26,9 +27,15 @@ all:
         # A server reached by IP that hosts several name-based vhosts.
         web2:
           ansible_host: 203.0.113.10
-          apache_tls_verify_sites:     # hostnames to audit (default: the inventory hostname)
+          tls_verify_sites:            # hostnames to audit (default: the inventory hostname)
             - example.org
             - www.example.org
           # Where the audit connects (default: ansible_host). The site names above are
-          # still sent as SNI, so this works for sites behind a CDN, too.
-          # apache_tls_verify_connect: 203.0.113.10
+          # still sent as SNI, so this also works for sites behind a CDN.
+          # tls_verify_connect: 203.0.113.10
+
+    nginx:
+      hosts:
+        web3.example.net:
+          # Sites on a non-standard port: give it with the name.
+          # tls_verify_sites: [web3.example.net, app.example.net:8443]

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# Shared settings for the *-tls-hardening.yml playbooks.
+#
+# Everything here is a computed "_tls_*" value with a default, so the public
+# "tls_*" variables can be set from inventory (group/host vars) or -e. Ansible
+# gives play vars precedence over inventory, so the public names are never
+# defined here directly.
+_tls_profiles:
+  # TLS 1.3 only. Recommended.
+  hardened:
+    protocols: [TLSv1.3]
+    tls12_ciphers: []
+  # Keeps TLS 1.2 for older clients, with forward-secret AEAD ciphers only.
+  compat:
+    protocols: [TLSv1.2, TLSv1.3]
+    tls12_ciphers:
+      - ECDHE-ECDSA-AES256-GCM-SHA384
+      - ECDHE-RSA-AES256-GCM-SHA384
+      - ECDHE-ECDSA-CHACHA20-POLY1305
+      - ECDHE-RSA-CHACHA20-POLY1305
+      - ECDHE-ECDSA-AES128-GCM-SHA256
+      - ECDHE-RSA-AES128-GCM-SHA256
+
+_tls_profile: "{{ tls_profile | default('hardened') }}"
+_tls_protocols: "{{ tls_protocols | default(_tls_profiles[_tls_profile].protocols) }}"
+_tls12_ciphers: "{{ tls12_ciphers | default(_tls_profiles[_tls_profile].tls12_ciphers) }}"
+# Server order: AES-256 for every client that offers it, AES-128-GCM last for
+# RFC 8446 minimal clients.
+_tls13_ciphersuites: "{{ tls13_ciphersuites | default(['TLS_AES_256_GCM_SHA384',
+                         'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256']) }}"
+# Hybrid ML-KEM first; classical ECDHE only as a fallback for older clients.
+_tls_groups: "{{ tls_groups | default(['X25519MLKEM768', 'SecP256r1MLKEM768',
+                 'SecP384r1MLKEM1024', 'X25519', 'secp256r1', 'secp384r1']) }}"
+
+_tls_verify: "{{ tls_verify | default(true) | bool }}"
+_tls_verify_sites: "{{ tls_verify_sites | default([inventory_hostname]) }}"
+# Inside delegate_to, plain ansible_host would be localhost's, hence hostvars.
+_tls_verify_connect: "{{ tls_verify_connect
+                         | default(hostvars[inventory_hostname].ansible_host | default(inventory_hostname)) }}"

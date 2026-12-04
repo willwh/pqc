@@ -7,3 +7,4 @@ inventory/*
 !inventory/example.yml
 results*.csv
 results*.json
+tests/collections/

@@ -1,0 +1,16 @@
+# Test inventory: the podman containers started by tests/run.sh.
+all:
+  vars:
+    ansible_connection: containers.podman.podman
+    ansible_python_interpreter: /usr/bin/python3
+    ansible_become: false        # already root in the container; no sudo installed
+    tls_verify_connect: 127.0.0.1
+  children:
+    apache:
+      hosts:
+        pqc-test-apache:
+          tls_verify_sites: [apache.test:8443]
+    nginx:
+      hosts:
+        pqc-test-nginx:
+          tls_verify_sites: [nginx.test:9443]
