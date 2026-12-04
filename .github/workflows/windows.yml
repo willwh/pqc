@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Windows scripts: lint + Pester on Windows PowerShell 5.1 and PowerShell 7, then
+# a -WhatIf dry run of Set-PqcTls.ps1 against the runner's real registry.
+name: windows
+on:
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint and Pester
+        run: ./windows/tests/Invoke-Tests.ps1
+      - name: Dry run against the real registry
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, BuildNumber
+          ./windows/Set-PqcTls.ps1 -TlsProfile compat -WhatIf
