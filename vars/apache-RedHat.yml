@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Apache on Enterprise Linux (RHEL, AlmaLinux, Rocky, CentOS Stream, Fedora):
+# httpd + mod_ssl, conf.d layout.
+_apache_service: httpd
+_apache_conf: /etc/httpd/conf.d/tls-hardening.conf
+_apache_conf_enabled: ""
+_apache_ctl: apachectl
+_apache_vhost_dirs: [/etc/httpd/conf.d/]
+# mod_ssl's ssl.conf sets SSLCipherSuite PROFILE=SYSTEM and SSLHonorCipherOrder
+# inside its <VirtualHost _default_:443>, which would override our server-wide
+# settings, so those lines get commented out.
+_apache_stock_ssl_conf: /etc/httpd/conf.d/ssl.conf

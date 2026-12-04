@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# Post-quantum TLS hardening for Apache httpd (Debian/Ubuntu layout), then an
-# audit of each site from the control node with tools/tls_audit.py.
+# Post-quantum TLS hardening for Apache httpd on Debian/Ubuntu and Enterprise
+# Linux (RHEL, AlmaLinux, Rocky), then an audit of each site from the control
+# node with tools/tls_audit.py.
 #
 #   ansible-playbook -i inventory/example.yml apache-tls-hardening.yml -K
 #   ansible-playbook -i inventory/example.yml apache-tls-hardening.yml -K -e tls_profile=compat
@@ -14,30 +15,53 @@
   vars_files:
     - vars/tls.yml
   vars:
-    _apache_conf: /etc/apache2/conf-available/tls-hardening.conf
+    _tls_server: apache
+    _apache_directives: SSLProtocol|SSLCipherSuite|SSLHonorCipherOrder|SSLOpenSSLConfCmd
 
   tasks:
+    - name: Detect platform
+      ansible.builtin.import_tasks: tasks/platform.yml
+      tags: [always]
+
     - name: Validate settings
       ansible.builtin.import_tasks: tasks/validate.yml
       tags: [validate]
 
     - name: Find vhosts that override the server-wide TLS settings
       ansible.builtin.command:
-        argv: [grep, -rlE, '^\s*(SSLProtocol|SSLCipherSuite|SSLOpenSSLConfCmd|Include\s.*options-ssl-apache)',
-               /etc/apache2/sites-enabled/]
+        argv: "{{ ['grep', '-rlE', _pattern] + _apache_vhost_dirs }}"
       register: _apache_overrides
       changed_when: false
       failed_when: _apache_overrides.rc > 1
+      vars:
+        _pattern: '^\s*({{ _apache_directives }}|Include\s.*options-ssl-apache)\b'
+
+    - name: Check whether tls-hardening.conf exists already
+      ansible.builtin.stat:
+        path: "{{ _apache_conf }}"
+      register: _apache_conf_before
 
     - name: Warn about overriding vhosts
       ansible.builtin.debug:
         msg: >-
-          These vhosts set their own TLS directives, which take precedence over
-          tls-hardening.conf: {{ _apache_overrides.stdout_lines | join(', ') }}
-      when: _apache_overrides.stdout_lines | length > 0
+          These files set their own TLS directives, which take precedence over
+          tls-hardening.conf: {{ _apache_other_overrides | join(', ') }}
+      when: _apache_other_overrides | length > 0
+      vars:
+        _apache_other_overrides: "{{ _apache_overrides.stdout_lines
+                                     | difference([_apache_conf, _apache_stock_ssl_conf]) }}"
 
     - name: Apply TLS hardening config
       block:
+        - name: Comment out TLS directives in the stock ssl.conf (moved to tls-hardening.conf)
+          ansible.builtin.replace:
+            path: "{{ _apache_stock_ssl_conf }}"
+            regexp: '^(\s*)((?:{{ _apache_directives }})\b.*)$'
+            replace: '\1# \2  # pqc: set in tls-hardening.conf'
+            backup: true
+          register: _apache_stock_edit
+          when: _apache_stock_ssl_conf | length > 0
+
         - name: Deploy tls-hardening.conf
           ansible.builtin.template:
             src: templates/apache-tls-hardening.conf.j2
@@ -49,22 +73,23 @@
         - name: Enable tls-hardening.conf
           ansible.builtin.command: a2enconf tls-hardening
           args:
-            creates: /etc/apache2/conf-enabled/tls-hardening.conf
+            creates: "{{ _apache_conf_enabled }}"
           register: _apache_enable
+          when: _apache_conf_enabled | length > 0
 
         - name: Test Apache config
-          ansible.builtin.command: apache2ctl configtest
+          ansible.builtin.command: "{{ _apache_ctl }} configtest"
           changed_when: false
 
         - name: Reload Apache
           ansible.builtin.systemd_service:
-            name: apache2
+            name: "{{ _apache_service }}"
             state: reloaded
-          when: _apache_tpl is changed or _apache_enable is changed
+          when: _apache_tpl is changed or _apache_enable is changed or _apache_stock_edit is changed
 
         # configtest doesn't apply SSL settings; a bad one only shows up on reload.
         - name: Check Apache is still running
-          ansible.builtin.command: systemctl is-active apache2
+          ansible.builtin.command: systemctl is-active {{ _apache_service }}
           register: _apache_active
           changed_when: false
           retries: 5
@@ -72,6 +97,14 @@
           until: _apache_active.rc == 0
 
       rescue:
+        - name: Restore the previous ssl.conf
+          ansible.builtin.copy:
+            src: "{{ _apache_stock_edit.backup_file }}"
+            dest: "{{ _apache_stock_ssl_conf }}"
+            remote_src: true
+            mode: "0644"
+          when: _apache_stock_edit.backup_file is defined
+
         - name: Restore the previous tls-hardening.conf
           ansible.builtin.copy:
             src: "{{ _apache_tpl.backup_file }}"
@@ -83,11 +116,17 @@
         - name: Disable tls-hardening.conf (it didn't exist before)
           ansible.builtin.command: a2disconf tls-hardening
           changed_when: true
-          when: _apache_tpl.backup_file is not defined
+          when: not _apache_conf_before.stat.exists and _apache_conf_enabled | length > 0
+
+        - name: Remove tls-hardening.conf (it didn't exist before)
+          ansible.builtin.file:
+            path: "{{ _apache_conf }}"
+            state: absent
+          when: not _apache_conf_before.stat.exists and _apache_conf_enabled | length == 0
 
         - name: Restart Apache with the previous config
           ansible.builtin.systemd_service:
-            name: apache2
+            name: "{{ _apache_service }}"
             state: restarted
 
         - name: Stop here

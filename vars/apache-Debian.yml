@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Apache on Debian/Ubuntu (apache2, a2enconf layout).
+_apache_service: apache2
+_apache_conf: /etc/apache2/conf-available/tls-hardening.conf
+_apache_conf_enabled: /etc/apache2/conf-enabled/tls-hardening.conf
+_apache_ctl: apache2ctl
+# Where vhosts live (searched for TLS directives that override ours).
+_apache_vhost_dirs: [/etc/apache2/sites-enabled/]
+# Stock file whose server-side TLS directives we comment out (none here:
+# mods-enabled/ssl.conf sets them server-wide and conf-enabled/ loads after it).
+_apache_stock_ssl_conf: ""

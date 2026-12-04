@@ -1,0 +1,17 @@
+# Inventory for the local lab (compose.yaml). Use from the control container:
+#   docker compose exec control ansible-playbook -i lab/inventory.yml apache-tls-hardening.yml
+all:
+  vars:
+    ansible_user: ansible
+    ansible_ssh_private_key_file: /keys/id_ed25519
+    ansible_ssh_common_args: -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+    ansible_python_interpreter: /usr/bin/python3
+  children:
+    apache:
+      hosts:
+        ubuntu-apache:
+        el-apache:
+    nginx:
+      hosts:
+        ubuntu-nginx:
+        el-nginx:

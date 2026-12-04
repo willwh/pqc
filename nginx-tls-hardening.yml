@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-# Post-quantum TLS hardening for nginx (Debian/Ubuntu layout), then an audit of
-# each site from the control node with tools/tls_audit.py.
+# Post-quantum TLS hardening for nginx on Debian/Ubuntu and Enterprise Linux
+# (RHEL, AlmaLinux, Rocky), then an audit of each site from the control node
+# with tools/tls_audit.py.
 #
 #   ansible-playbook -i inventory/example.yml nginx-tls-hardening.yml -K
 #   ansible-playbook -i inventory/example.yml nginx-tls-hardening.yml -K -e tls_profile=compat
 #
 # Runs against the "nginx" inventory group (override with -e tls_hosts=...).
 # Writes /etc/nginx/conf.d/tls-hardening.conf (http{} level) and comments out the
-# ssl_* lines Debian/Ubuntu ship in nginx.conf, which would otherwise be duplicates.
+# ssl_* lines Debian/Ubuntu ship in nginx.conf, which would otherwise be duplicates
+# (EL ships them commented out already).
 # All settings: see README.md.
 - name: Harden nginx TLS
   hosts: "{{ tls_hosts | default('nginx') }}"
@@ -19,8 +21,13 @@
     _nginx_conf: /etc/nginx/conf.d/tls-hardening.conf
     _nginx_main: /etc/nginx/nginx.conf
     _nginx_directives: protocols|prefer_server_ciphers|ciphers|ecdh_curve|session_tickets|conf_command
+    _tls_server: nginx
 
   tasks:
+    - name: Detect platform
+      ansible.builtin.import_tasks: tasks/platform.yml
+      tags: [always]
+
     - name: Validate settings
       ansible.builtin.import_tasks: tasks/validate.yml
       tags: [validate]
@@ -40,11 +47,17 @@
 
     - name: Find server blocks that override the http-level TLS settings
       ansible.builtin.command:
-        argv: [grep, -rlE, '^\s*(ssl_({{ _nginx_directives }})|include\s.*options-ssl-nginx)\b',
-               /etc/nginx/sites-enabled/, /etc/nginx/conf.d/]
+        argv: "{{ ['grep', '-rlE', _pattern] + _nginx_vhost_dirs }}"
       register: _nginx_overrides
       changed_when: false
       failed_when: _nginx_overrides.rc > 1
+      vars:
+        _pattern: '^\s*(ssl_({{ _nginx_directives }})|include\s.*options-ssl-nginx)\b'
+
+    - name: Check whether tls-hardening.conf exists already
+      ansible.builtin.stat:
+        path: "{{ _nginx_conf }}"
+      register: _nginx_conf_before
 
     - name: Warn about overriding server blocks
       ansible.builtin.debug:
@@ -110,7 +123,7 @@
           ansible.builtin.file:
             path: "{{ _nginx_conf }}"
             state: absent
-          when: _nginx_tpl.backup_file is not defined
+          when: not _nginx_conf_before.stat.exists
 
         - name: Restart nginx with the previous config
           ansible.builtin.systemd_service:

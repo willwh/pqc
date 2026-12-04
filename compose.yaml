@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+# Local lab: four throwaway web servers plus an Ansible control node.
+# Works with "docker compose" and "podman compose".
+#
+#   docker compose up -d --build
+#   docker compose exec control ansible-playbook -i lab/inventory.yml apache-tls-hardening.yml
+#   docker compose exec control ansible-playbook -i lab/inventory.yml nginx-tls-hardening.yml
+#   docker compose exec control python3 tools/tls_audit.py ubuntu-apache el-nginx
+#   python3 tools/tls_audit.py localhost:8443        # from the host, via the published ports
+#   docker compose down -v
+#
+# Other base images:  EL_IMAGE=docker.io/library/almalinux:9  or  quay.io/rockylinux/rockylinux:10
+#                     DEBIAN_IMAGE=docker.io/library/debian:13
+
+# Targets run systemd as PID 1, which needs a privileged container under Docker.
+# These are lab containers: don't publish them beyond localhost.
+x-target: &target
+  privileged: true
+  volumes:
+    - ssh-keys:/keys:ro
+
+services:
+  ubuntu-apache:
+    <<: *target
+    image: localhost/pqc-lab/ubuntu-apache
+    hostname: ubuntu-apache
+    build:
+      context: lab
+      dockerfile: target-debian.Containerfile
+      args: { BASE: "${DEBIAN_IMAGE:-docker.io/library/ubuntu:26.04}", SERVER: apache2 }
+    ports: ["127.0.0.1:8443:443"]
+
+  ubuntu-nginx:
+    <<: *target
+    image: localhost/pqc-lab/ubuntu-nginx
+    hostname: ubuntu-nginx
+    build:
+      context: lab
+      dockerfile: target-debian.Containerfile
+      args: { BASE: "${DEBIAN_IMAGE:-docker.io/library/ubuntu:26.04}", SERVER: nginx }
+    ports: ["127.0.0.1:8444:443"]
+
+  el-apache:
+    <<: *target
+    image: localhost/pqc-lab/el-apache
+    hostname: el-apache
+    build:
+      context: lab
+      dockerfile: target-el.Containerfile
+      args: { BASE: "${EL_IMAGE:-docker.io/library/almalinux:10}", SERVER: httpd }
+    ports: ["127.0.0.1:8445:443"]
+
+  el-nginx:
+    <<: *target
+    image: localhost/pqc-lab/el-nginx
+    hostname: el-nginx
+    build:
+      context: lab
+      dockerfile: target-el.Containerfile
+      args: { BASE: "${EL_IMAGE:-docker.io/library/almalinux:10}", SERVER: nginx }
+    ports: ["127.0.0.1:8446:443"]
+
+  control:
+    image: localhost/pqc-lab/control
+    hostname: control
+    build:
+      context: lab
+      dockerfile: control.Containerfile
+    volumes:
+      - .:/pqc:z
+      - ssh-keys:/keys
+    depends_on: [ubuntu-apache, ubuntu-nginx, el-apache, el-nginx]
+
+volumes:
+  ssh-keys:

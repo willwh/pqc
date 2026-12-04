@@ -3,14 +3,14 @@ all:
   vars:
     ansible_connection: containers.podman.podman
     ansible_python_interpreter: /usr/bin/python3
-    ansible_become: false        # already root in the container; no sudo installed
+    ansible_become: false        # already root in the container
     tls_verify_connect: 127.0.0.1
   children:
     apache:
       hosts:
-        pqc-test-apache:
-          tls_verify_sites: [apache.test:8443]
+        pqc-test-ubuntu-apache: { tls_verify_sites: [ubuntu-apache.test:9443] }
+        pqc-test-el-apache:     { tls_verify_sites: [el-apache.test:9445] }
     nginx:
       hosts:
-        pqc-test-nginx:
-          tls_verify_sites: [nginx.test:9443]
+        pqc-test-ubuntu-nginx:  { tls_verify_sites: [ubuntu-nginx.test:9444] }
+        pqc-test-el-nginx:      { tls_verify_sites: [el-nginx.test:9446] }

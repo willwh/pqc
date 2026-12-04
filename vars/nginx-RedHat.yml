@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# nginx on Enterprise Linux. nginx.conf's example TLS server block ships
+# commented out, so there is nothing there to override us.
+_nginx_vhost_dirs: [/etc/nginx/conf.d/, /etc/nginx/default.d/]

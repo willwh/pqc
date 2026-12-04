@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Integration tests: run both playbooks against throwaway podman containers
-# (Ubuntu 26.04 + systemd + Apache / nginx) and check the results with
-# tools/tls_audit.py.
+# (Ubuntu 26.04 and AlmaLinux 10, each with Apache and nginx; the lab/ images)
+# and check the results with tools/tls_audit.py.
 #
-#   tests/run.sh            # build, test, clean up
-#   KEEP=1 tests/run.sh     # leave the containers running afterwards
+#   tests/run.sh                        # build, test, clean up
+#   tests/run.sh ubuntu-nginx el-nginx  # only these targets
+#   KEEP=1 tests/run.sh                 # leave the containers running afterwards
+#   EL_IMAGE=docker.io/library/almalinux:9 tests/run.sh el-apache el-nginx
+#                                       # other base images (also DEBIAN_IMAGE)
 #
 # Needs: podman (rootless is fine), ansible-core, python3.
 set -uo pipefail
@@ -17,9 +20,19 @@ FAIL=0
 export ANSIBLE_COLLECTIONS_PATH="$PWD/tests/collections"
 export ANSIBLE_NOCOLOR=1 ANSIBLE_DEPRECATION_WARNINGS=0 ANSIBLE_HOST_KEY_CHECKING=0
 
-declare -A PORT=([apache]=8443 [nginx]=9443)
-declare -A PKG=([apache]=apache2 [nginx]=nginx)
-declare -A SVC=([apache]=apache2 [nginx]=nginx)
+ALL=(ubuntu-apache ubuntu-nginx el-apache el-nginx)
+TARGETS=("${@:-${ALL[@]}}")
+declare -A PORT=([ubuntu-apache]=9443 [ubuntu-nginx]=9444 [el-apache]=9445 [el-nginx]=9446)
+declare -A SVC=([ubuntu-apache]=apache2 [ubuntu-nginx]=nginx [el-apache]=httpd [el-nginx]=nginx)
+for t in "${TARGETS[@]}"; do [[ -n ${PORT[$t]:-} ]] || { echo "unknown target: $t (have: ${ALL[*]})"; exit 2; }; done
+
+# Containerfile and package for a target.
+image_args() {
+  case $1 in
+    ubuntu-*) echo "lab/target-debian.Containerfile ${SVC[$1]} ${DEBIAN_IMAGE:-docker.io/library/ubuntu:26.04}" ;;
+    el-*)     echo "lab/target-el.Containerfile ${SVC[$1]} ${EL_IMAGE:-docker.io/library/almalinux:10}" ;;
+  esac
+}
 
 say() { printf '\n== %s\n' "$*"; }
 
@@ -36,33 +49,35 @@ check() {
   fi
 }
 
-play()  { local s=$1; shift; ansible-playbook -i tests/inventory.yml "$s-tls-hardening.yml" "$@"; }
+# play <target> [args]: run the target's playbook against that target only.
+play()  { local t=$1; shift; ansible-playbook -i tests/inventory.yml "${t#*-}-tls-hardening.yml" -l "pqc-test-$t" "$@"; }
 audit() { python3 tools/tls_audit.py "$1.test:${PORT[$1]}" --connect 127.0.0.1 --no-color --profile "$2"; }
 alive() { podman exec "pqc-test-$1" systemctl is-active --quiet "${SVC[$1]}"; }
 # A second run must not change anything.
 idempotent() { local out; out=$(play "$@") || return 1; grep -Eq 'changed=0 .*failed=0' <<<"$out"; }
 
 cleanup() {
-  if [[ -z ${KEEP:-} ]]; then podman rm -f pqc-test-apache pqc-test-nginx >/dev/null 2>&1; fi
+  if [[ -z ${KEEP:-} ]]; then for t in "${TARGETS[@]}"; do podman rm -f "pqc-test-$t" >/dev/null 2>&1; done; fi
 }
 trap cleanup EXIT
 
 say "setup"
 ansible-galaxy collection install -r tests/requirements.yml -p tests/collections >"$LOG/galaxy.log" 2>&1 \
   || { echo "ansible-galaxy failed, see $LOG/galaxy.log"; exit 1; }
-for s in apache nginx; do
-  podman build -q --build-arg SERVER="${PKG[$s]}" -t "pqc-test:${PKG[$s]}" -f tests/Containerfile tests >/dev/null \
+for s in "${TARGETS[@]}"; do
+  read -r file pkg base < <(image_args "$s")
+  podman build -q --build-arg BASE="$base" --build-arg SERVER="$pkg" -t "localhost/pqc-lab/$s" -f "$file" lab >/dev/null \
     || { echo "image build failed for $s"; exit 1; }
   podman rm -f "pqc-test-$s" >/dev/null 2>&1
-  podman run -d --name "pqc-test-$s" --hostname "$s.test" -p "127.0.0.1:${PORT[$s]}:443" "pqc-test:${PKG[$s]}" >/dev/null
+  podman run -d --name "pqc-test-$s" --hostname "$s.test" -p "127.0.0.1:${PORT[$s]}:443" "localhost/pqc-lab/$s" >/dev/null
 done
-for s in apache nginx; do
+for s in "${TARGETS[@]}"; do
   for _ in $(seq 30); do alive "$s" && break; sleep 1; done
   alive "$s" || { echo "$s did not start"; exit 1; }
   echo "  $s up on 127.0.0.1:${PORT[$s]}"
 done
 
-for s in apache nginx; do
+for s in "${TARGETS[@]}"; do
   say "$s"
   check "stock config fails 'hardened'"                    1 audit "$s" hardened
 

@@ -33,11 +33,12 @@ pqc/
 ├── tools/tls_audit.py                    # the scanner
 ├── apache-tls-hardening.yml              # playbook for Apache httpd
 ├── nginx-tls-hardening.yml               # playbook for nginx
-├── vars/tls.yml                          # shared settings and profiles
-├── tasks/                                # shared validation and audit tasks
+├── vars/                                 # shared settings, profiles, per-OS paths
+├── tasks/                                # shared platform, validation and audit tasks
 ├── templates/                            # Apache and nginx config templates
 ├── inventory/example.yml                 # example Ansible inventory
 ├── examples/targets.csv                  # example scanner input
+├── compose.yaml, lab/                    # local lab: 4 web servers + Ansible (docker or podman)
 ├── tests/                                # podman integration tests
 └── LICENSE                               # Apache-2.0
 ```
@@ -157,17 +158,23 @@ completes a handshake.
 
 ## Hardening playbooks (Apache and nginx)
 
-Two Ansible playbooks apply the same TLS policy to Debian/Ubuntu servers, then audit
-every site with `tls_audit.py` from the control node:
+Two Ansible playbooks apply the same TLS policy to Debian/Ubuntu and Enterprise
+Linux (RHEL, AlmaLinux, Rocky) servers, then audit every site with `tls_audit.py`
+from the control node. The OS family is detected per host, so one inventory group can
+mix both:
 
-| Playbook | Inventory group | Writes |
-|---|---|---|
-| `apache-tls-hardening.yml` | `apache` | `/etc/apache2/conf-available/tls-hardening.conf`, enabled with `a2enconf` |
-| `nginx-tls-hardening.yml` | `nginx` | `/etc/nginx/conf.d/tls-hardening.conf`, and comments out the `ssl_*` lines in `nginx.conf` that would otherwise be duplicates |
+| Playbook | Group | Debian / Ubuntu | Enterprise Linux |
+|---|---|---|---|
+| `apache-tls-hardening.yml` | `apache` | writes `/etc/apache2/conf-available/tls-hardening.conf`, enabled with `a2enconf` | writes `/etc/httpd/conf.d/tls-hardening.conf`, and comments out `SSLCipherSuite` / `SSLHonorCipherOrder` in mod_ssl's `ssl.conf` (they're set inside its default vhost, so they'd win) |
+| `nginx-tls-hardening.yml` | `nginx` | writes `/etc/nginx/conf.d/tls-hardening.conf`, and comments out the `ssl_*` lines in `nginx.conf` that would otherwise be duplicates | writes `/etc/nginx/conf.d/tls-hardening.conf` |
 
-Requirements on the server: Debian or Ubuntu package layout, systemd, **OpenSSL 3.5
-or later**, and Apache 2.4.36+ or nginx 1.19.4+. On the control node: ansible-core
-and Python 3.9+.
+Requirements on the server: systemd, **OpenSSL 3.5 or later**, and Apache 2.4.36+ or
+nginx 1.19.4+. Tested on Ubuntu 26.04, AlmaLinux 9 and AlmaLinux 10 (EL 9.6+ and
+EL 10 ship OpenSSL 3.5). On the control node: ansible-core and Python 3.9+.
+
+On Enterprise Linux the explicit settings take precedence over the system-wide
+crypto policy for Apache and nginx; other services keep following
+`update-crypto-policies`.
 
 ```sh
 cp inventory/example.yml inventory/prod.yml   # then edit
@@ -235,16 +242,44 @@ to both playbooks.
 
 ### Tests
 
-`tests/run.sh` builds Ubuntu 26.04 + systemd containers with Apache and nginx,
-runs both playbooks against them, and checks each result with `tls_audit.py`. It
-covers both profiles, idempotence, validation, and rollback on a fresh server and
-on an already-hardened one. It needs podman (rootless is fine), ansible-core and
-Python 3:
+`tests/run.sh` builds Ubuntu 26.04 and AlmaLinux 10 + systemd containers with
+Apache and nginx, runs the playbooks against them, and checks each result with
+`tls_audit.py`. It covers both profiles, idempotence, validation, and rollback on a
+fresh server and on an already-hardened one. It needs podman (rootless is fine),
+ansible-core and Python 3:
 
 ```sh
-tests/run.sh            # 36 checks; containers are removed afterwards
-KEEP=1 tests/run.sh     # leave them running on 127.0.0.1:8443 (Apache) and :9443 (nginx)
+tests/run.sh                         # 72 checks; containers are removed afterwards
+tests/run.sh el-apache el-nginx      # only some targets
+EL_IMAGE=docker.io/library/almalinux:9 tests/run.sh el-apache el-nginx
+KEEP=1 tests/run.sh                  # leave them running on 127.0.0.1:9443-9446
 ```
+
+## Local lab (docker or podman)
+
+`compose.yaml` starts four throwaway web servers (Ubuntu and AlmaLinux, each with
+Apache and nginx, self-signed certificates, stock TLS config) and an Ansible control
+node that reaches them over SSH, like real servers. It works with `docker compose`
+and `podman compose`, so nothing but a container engine is needed, on Linux, macOS
+or Windows:
+
+```sh
+docker compose up -d --build
+docker compose exec control python3 tools/tls_audit.py ubuntu-apache el-apache ubuntu-nginx el-nginx
+docker compose exec control ansible-playbook -i lab/inventory.yml apache-tls-hardening.yml
+docker compose exec control ansible-playbook -i lab/inventory.yml nginx-tls-hardening.yml
+docker compose exec control python3 tools/tls_audit.py ubuntu-apache el-apache ubuntu-nginx el-nginx
+docker compose down -v
+```
+
+The repository is mounted into the control node, so edits to the playbooks take
+effect immediately. The sites are also published on `127.0.0.1:8443`-`8446` for
+running the scanner from the host. Other base images: set `EL_IMAGE` (for example
+`docker.io/library/almalinux:9` or `quay.io/rockylinux/rockylinux:10`) or
+`DEBIAN_IMAGE` (for example `docker.io/library/debian:13`).
+
+The web server containers run systemd and are privileged. Keep the lab on a
+workstation, not on a shared host.
 
 ## Sites behind a CDN
 
