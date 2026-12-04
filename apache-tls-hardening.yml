@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+# Post-quantum TLS hardening for Apache httpd (Debian/Ubuntu layout), then an
+# audit of each site from the control node with tools/tls_audit.py.
+#
+#   ansible-playbook -i inventory/example.yml apache-tls-hardening.yml -K
+#   ansible-playbook -i inventory/example.yml apache-tls-hardening.yml -K -e apache_tls_profile=compat
+#
+# Every setting below can be overridden from inventory (group/host vars) or -e.
+# See README.md for the variable reference.
+- name: Harden Apache TLS
+  hosts: "{{ apache_tls_hosts | default('webservers') }}"
+  become: true
+  gather_facts: false
+  vars:
+    _profiles:
+      # TLS 1.3 only. Recommended.
+      hardened:
+        protocols: [TLSv1.3]
+        tls12_ciphers: []
+      # Keeps TLS 1.2 for older clients, with forward-secret AEAD ciphers only.
+      compat:
+        protocols: [TLSv1.2, TLSv1.3]
+        tls12_ciphers:
+          - ECDHE-ECDSA-AES256-GCM-SHA384
+          - ECDHE-RSA-AES256-GCM-SHA384
+          - ECDHE-ECDSA-CHACHA20-POLY1305
+          - ECDHE-RSA-CHACHA20-POLY1305
+          - ECDHE-ECDSA-AES128-GCM-SHA256
+          - ECDHE-RSA-AES128-GCM-SHA256
+    _profile: "{{ apache_tls_profile | default('hardened') }}"
+    _protocols: "{{ apache_tls_protocols | default(_profiles[_profile].protocols) }}"
+    _tls12_ciphers: "{{ apache_tls12_ciphers | default(_profiles[_profile].tls12_ciphers) }}"
+    # Server order (SSLHonorCipherOrder on): AES-256 for every client that offers it,
+    # AES-128-GCM last for RFC 8446 minimal clients.
+    _tls13_ciphersuites: "{{ apache_tls13_ciphersuites | default(['TLS_AES_256_GCM_SHA384',
+                             'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256']) }}"
+    # Hybrid ML-KEM first; classical ECDHE only as a fallback for older clients.
+    _groups: "{{ apache_tls_groups | default(['X25519MLKEM768', 'SecP256r1MLKEM768',
+                 'SecP384r1MLKEM1024', 'X25519', 'secp256r1', 'secp384r1']) }}"
+    _verify: "{{ apache_tls_verify | default(true) | bool }}"
+    _verify_sites: "{{ apache_tls_verify_sites | default([inventory_hostname]) }}"
+    # Inside delegate_to, plain ansible_host would be localhost's, hence hostvars.
+    _verify_connect: "{{ apache_tls_verify_connect
+                         | default(hostvars[inventory_hostname].ansible_host | default(inventory_hostname)) }}"
+
+  tasks:
+    - name: Check OpenSSL is new enough for ML-KEM (>= 3.5)
+      ansible.builtin.command: openssl version
+      register: _openssl
+      changed_when: false
+      failed_when: >-
+        (_openssl.stdout.split()[1] | regex_replace('[^0-9.].*$', '')) is version('3.5', '<')
+
+    - name: Deploy and enable TLS hardening config
+      block:
+        - name: Deploy tls-hardening.conf
+          ansible.builtin.template:
+            src: templates/apache-tls-hardening.conf.j2
+            dest: /etc/apache2/conf-available/tls-hardening.conf
+            mode: "0644"
+          notify: Reload apache2
+
+        - name: Enable tls-hardening.conf
+          ansible.builtin.command: a2enconf tls-hardening
+          args:
+            creates: /etc/apache2/conf-enabled/tls-hardening.conf
+          notify: Reload apache2
+
+        - name: Test Apache config
+          ansible.builtin.command: apache2ctl configtest
+          changed_when: false
+      rescue:
+        - name: Disable tls-hardening.conf again (config test failed)
+          ansible.builtin.command: a2disconf tls-hardening
+          changed_when: true
+        - name: Stop here
+          ansible.builtin.fail:
+            msg: "apache2ctl configtest failed; tls-hardening disabled, Apache not reloaded."
+
+    - name: Apply now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Audit sites with tls_audit.py
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/tools/tls_audit.py"
+          - "{{ item }}"
+          - --connect
+          - "{{ _verify_connect }}"
+          - --profile
+          - "{{ _profile }}"
+          - --no-color
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      failed_when: false
+      loop: "{{ _verify_sites }}"
+      register: _audit
+      when: _verify
+
+    - name: Show audit
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ _audit.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      failed_when: item.rc | default(0) != 0
+      when: _verify
+
+  handlers:
+    - name: Reload apache2
+      ansible.builtin.systemd_service:
+        name: apache2
+        state: reloaded

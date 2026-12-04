@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+# Server-wide TLS hardening (post-quantum). Every vhost inherits this unless it
+# sets its own SSLProtocol / SSLCipherSuite / SSLOpenSSLConfCmd.
+# Needs OpenSSL >= 3.5 for the ML-KEM hybrid groups.
+# Verify with: python3 tools/tls_audit.py https://<site>
+
+<IfModule ssl_module>
+    SSLProtocol -all {{ _protocols | map('regex_replace', '^', '+') | join(' ') }}
+
+    SSLCipherSuite TLSv1.3 {{ _tls13_ciphersuites | join(':') }}
+{% if _tls12_ciphers | length > 0 %}
+    SSLCipherSuite {{ _tls12_ciphers | join(':') }}
+{% endif %}
+
+    # Key exchange: hybrid ML-KEM first, classical ECDHE only as fallback for old clients.
+    SSLOpenSSLConfCmd Groups {{ _groups | join(':') }}
+
+    # Use the server's order above (so PQ groups win even if a client lists X25519 first).
+    SSLHonorCipherOrder on
+    SSLSessionTickets off
+</IfModule>

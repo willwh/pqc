@@ -1,0 +1,250 @@
+# pqc: post-quantum TLS audit and hardening
+
+Tools to check what your web servers accept for TLS, and to harden them for the
+move to post-quantum cryptography (PQC):
+
+- **`tools/tls_audit.py`**: a single-file TLS scanner. It reports which protocols,
+  cipher suites and key-exchange groups (including ML-KEM) a server accepts, then
+  grades the result against a hardening profile. Pure Python standard library, so
+  it runs anywhere Python 3.9+ runs, including Windows, with no OpenSSL binary needed.
+- **`apache-tls-hardening.yml`**: an Ansible playbook that applies a hardened,
+  PQ-ready TLS config to Apache httpd and then audits the result with the scanner.
+
+## Why
+
+In December 2026 the NSA advised owners and operators of National Security Systems
+to move to post-quantum cryptography immediately
+([press release](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)).
+The companion advisory is *Immediate Actions to Push Toward Post-Quantum* (PP-26-4956).
+Reporting on it gives end of 2030 as the target for retiring RSA, Diffie-Hellman,
+ECDH and ECDSA.
+
+For TLS, the most urgent part is **key exchange**. Traffic recorded today can be
+decrypted later once classical key exchange is broken ("harvest now, decrypt
+later"). Hybrid ML-KEM groups such as `X25519MLKEM768` fix that now. Current
+browsers already offer them, and OpenSSL 3.5 and later supports them, so turning
+them on for a public site costs nothing in compatibility.
+
+## Contents
+
+```
+pqc/
+├── tools/tls_audit.py                    # the scanner
+├── LICENSE                               # Apache-2.0
+├── apache-tls-hardening.yml              # Ansible playbook for Apache httpd
+├── templates/apache-tls-hardening.conf.j2
+├── inventory/example.yml                 # example Ansible inventory
+└── examples/targets.csv                  # example scanner input
+```
+
+## tls_audit.py
+
+### Quick start
+
+```sh
+python3 tools/tls_audit.py https://example.com
+python3 tools/tls_audit.py example.com:8443 --profile compat
+python3 tools/tls_audit.py examples/targets.csv --csv-out results.csv
+```
+
+On Windows use `py tools\tls_audit.py ...`. Nothing to install.
+
+Example output:
+
+```
+example.com:443  [hardened]  PASS
+  Protocols    TLSv1.3
+  Default      TLSv1.3 TLS_AES_256_GCM_SHA384 X25519MLKEM768 (PQ)
+  TLSv1.3      TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256 TLS_AES_128_GCM_SHA256
+  Groups       secp256r1 secp384r1 x25519 SecP256r1MLKEM768* X25519MLKEM768* SecP384r1MLKEM1024*   (* = post-quantum)
+  Certificate  EC P-384, ecdsa-with-SHA384, CN=example.com, expires 2027-03-04 (89d), verify: ok
+```
+
+A failing target lists each problem: `x` lines are policy violations and `!` lines
+are warnings. TLS 1.2 and older ciphers are labelled `CBC`, `SHA1/MD5-MAC`,
+`no-PFS`, `broken` or `no-auth/no-enc`.
+
+### Targets
+
+Positional arguments can be any mix of:
+
+| Form | Example |
+|---|---|
+| URL | `https://example.com`, `https://example.com:8443/path` (`ldaps`, `imaps`, `smtps` and `pop3s` get their default ports) |
+| host, host:port | `example.com`, `example.com:8443`, `[2001:db8::1]:443`, `203.0.113.10` |
+| CSV file | `targets.csv` |
+
+CSV files either have a header row naming any of these columns: `target` (or `url`
+or `host`), `port`, `sni`, `connect`, `profile`. Or they have no header and each row
+is `target[,sni[,connect]]`. Blank lines and lines starting with `#` are skipped.
+See [`examples/targets.csv`](examples/targets.csv).
+
+- `sni`: the server name to send. Defaults to the target hostname, or to none for IP addresses.
+- `connect`: the address to connect to instead of resolving the target. Use it to
+  test an **origin server behind a CDN** while still sending the real hostname.
+- `profile`: a per-row profile that overrides `--profile`.
+
+### Options
+
+| Option | |
+|---|---|
+| `-p, --profile {hardened,compat,cnsa2}` | policy to grade against (default `hardened`) |
+| `--sni NAME`, `--connect ADDR` | the same as the CSV columns, for a single target |
+| `--json` | print JSON instead of the text report |
+| `--json-out FILE`, `--csv-out FILE` | also write full JSON, or a one-line-per-target CSV summary |
+| `--timeout SECS` | per-connection timeout (default 8) |
+| `-w, --workers N` | parallel probes per target (default 8) |
+| `-P, --parallel N` | targets scanned at once (default 4) |
+| `--show-profile` | print the selected profile's rules as JSON and exit |
+| `--no-color` | disable ANSI colour |
+
+Exit status: `0` all targets pass, `1` at least one failed its profile, `2` at least
+one was unreachable. That makes it usable as a CI or monitoring check.
+
+### Profiles
+
+| | `compat` | `hardened` (default) | `cnsa2` |
+|---|---|---|---|
+| For | public sites that must support old clients | public web servers | National Security Systems / internal |
+| Protocols | TLS 1.2, 1.3 | TLS 1.3 | TLS 1.3 |
+| TLS 1.3 suites | AES-256-GCM, ChaCha20, AES-128-GCM | AES-256-GCM, ChaCha20, AES-128-GCM | AES-256-GCM only |
+| TLS 1.2 ciphers | ECDHE + AES-GCM / ChaCha20 only | none | none |
+| Key exchange allowed | hybrid ML-KEM, ML-KEM-1024, x25519, P-256, P-384 | same as `compat` | ML-KEM-1024 only |
+| Key exchange required | at least one PQ group, chosen for a browser-like client | same as `compat` | ML-KEM-1024 |
+| Certificate | EC ≥ 256, RSA ≥ 2048, Ed25519, ML-DSA (warnings only) | EC ≥ 256, RSA ≥ 3072, Ed25519, ML-DSA (warnings only) | ML-DSA-87 (enforced) |
+
+`cnsa2` follows the draft CNSA 2.0 TLS profile
+([draft-becker-cnsa2-tls-profile](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/)).
+Mainstream browsers **cannot** connect to a server configured that way. They don't
+offer pure ML-KEM-1024, and public CAs don't issue ML-DSA certificates yet.
+
+`TLS_AES_128_GCM_SHA256` is allowed in `hardened` on purpose. RFC 8446 makes it
+mandatory to implement, and AES-128 meets NIST's lowest PQC security category.
+Requiring AES-256 only is a CNSA 2.0 rule.
+
+### How it works
+
+Each probe is a hand-built ClientHello that offers just the thing being tested. The
+scanner reads the server's ServerHello, HelloRetryRequest or alert, and never
+completes a handshake.
+
+- **Protocols**: one hello per version, SSLv3 to TLS 1.3.
+- **TLS ≤ 1.2 ciphers**: offer every known suite, record the one the server picks,
+  remove it, and repeat. It also detects whether the server or the client's order wins.
+- **TLS 1.3 suites and groups**: offer one at a time with an **empty key_share**.
+  A server that supports the group answers with a HelloRetryRequest naming it. So
+  ML-KEM support is detected without doing any PQ crypto on the client.
+- **Default group**: offer groups in a browser's order (`X25519MLKEM768, x25519, P-256, P-384`)
+  and see which one the server picks.
+- **Certificate**: fetched with Python's `ssl` module and parsed from DER.
+
+### Limitations
+
+- It's a focused scanner, not a full TLS assessment. It does not check HSTS, OCSP,
+  chain completeness, renegotiation, or known vulnerabilities such as Heartbleed or
+  ROBOT. Use [testssl.sh](https://testssl.sh/) or [sslyze](https://github.com/nabla-c0d3/sslyze) for those.
+- It doesn't test SSLv2. It only detects cipher suites in its built-in table
+  (everything OpenSSL knows, plus legacy RC4, DES, 3DES and export suites).
+- The certificate is fetched with your local Python's TLS stack. A server that only
+  speaks algorithms that stack lacks (for example an ML-DSA-only server) is still
+  probed fully, but its certificate details will be missing.
+- Each target takes about 50 to 150 connections. **Only scan systems you are authorised to test.**
+
+## apache-tls-hardening.yml
+
+Writes `/etc/apache2/conf-available/tls-hardening.conf`, enables it with
+`a2enconf`, checks the config, reloads Apache, and then audits each site with
+`tls_audit.py` from the control node. The config applies server-wide, so every
+vhost inherits it unless the vhost sets its own `SSLProtocol`, `SSLCipherSuite` or
+`SSLOpenSSLConfCmd`. Certbot's `options-ssl-apache.conf` sets these, so check for
+vhosts that `Include` it.
+
+Requirements: Debian or Ubuntu with the `apache2` package layout, Apache 2.4.36 or
+later, and **OpenSSL 3.5 or later** on the server. The playbook checks the OpenSSL
+version and stops if it's too old.
+
+```sh
+cp inventory/example.yml inventory/prod.yml   # then edit
+ansible-playbook -i inventory/prod.yml apache-tls-hardening.yml -K
+```
+
+If `apache2ctl configtest` fails, the playbook disables the new config again and
+stops without reloading, so the running server is never affected.
+
+With the default `hardened` profile it produces:
+
+```apache
+<IfModule ssl_module>
+    SSLProtocol -all +TLSv1.3
+    SSLCipherSuite TLSv1.3 TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
+    SSLOpenSSLConfCmd Groups X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:secp256r1:secp384r1
+    SSLHonorCipherOrder on
+    SSLSessionTickets off
+</IfModule>
+```
+
+### Variables
+
+Set them in inventory (group or host vars) or with `-e`. All are optional.
+
+| Variable | Default | |
+|---|---|---|
+| `apache_tls_hosts` | `webservers` | inventory group or pattern to run against (`-e` only) |
+| `apache_tls_profile` | `hardened` | `hardened` (TLS 1.3 only) or `compat` (adds TLS 1.2 with AEAD ciphers) |
+| `apache_tls_protocols` | from profile | e.g. `[TLSv1.2, TLSv1.3]` |
+| `apache_tls13_ciphersuites` | AES-256-GCM, ChaCha20, AES-128-GCM | in server preference order |
+| `apache_tls12_ciphers` | from profile | OpenSSL names, used only if TLS 1.2 is enabled |
+| `apache_tls_groups` | `X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1` | key-exchange groups in preference order |
+| `apache_tls_verify` | `true` | run the audit after applying |
+| `apache_tls_verify_sites` | `[inventory_hostname]` | hostnames to audit on this server |
+| `apache_tls_verify_connect` | `ansible_host` | address the audit connects to |
+
+### Other servers
+
+The same settings for **nginx** (built against OpenSSL 3.5 or later):
+
+```nginx
+ssl_protocols TLSv1.3;
+ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:secp256r1:secp384r1;
+ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;
+ssl_prefer_server_ciphers on;
+ssl_session_tickets off;
+```
+
+## Sites behind a CDN
+
+If a site is proxied by a CDN, visitors negotiate TLS with the **CDN**, not your
+server. Hardening the origin doesn't change what the public sees. Audit both:
+
+```sh
+python3 tools/tls_audit.py https://example.com                            # what visitors get
+python3 tools/tls_audit.py https://example.com --connect 203.0.113.10     # your origin
+```
+
+CDNs usually let you set a minimum TLS version but not the TLS 1.3 cipher suites or
+key-exchange groups. Cloudflare, for example, also accepts `TLS_AES_128_GCM_SHA256`,
+`secp521r1` and the pre-standard `X25519Kyber768Draft00` group. So a proxied site
+may not pass `hardened` even when its origin does.
+
+## Certificates
+
+The key-exchange change gives you PQ protection for confidentiality today.
+Post-quantum *authentication* (ML-DSA certificates) isn't available from public CAs
+yet. Until it is, use ECDSA P-256 or P-384 certificates, or RSA of at least 3072
+bits. With certbot:
+
+```sh
+certbot certonly --key-type ecdsa --elliptic-curve secp384r1 --cert-name <name> -d <domain> ...
+```
+
+## References
+
+- NSA press release, 2 Dec 2026: [NSA Advises Immediate Transition to Post-Quantum Cryptography](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
+- [draft-becker-cnsa2-tls-profile](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/): CNSA 2.0 profile for TLS
+- [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446): TLS 1.3
+- [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final): ML-KEM
+- [Mozilla SSL Configuration Generator](https://ssl-config.mozilla.org/)
+
+## License
+
+[Apache License 2.0](LICENSE)

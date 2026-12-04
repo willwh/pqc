@@ -1,0 +1,6 @@
+target,sni,connect,profile
+# Lines starting with # are skipped. Only "target" is required.
+https://example.com,,,
+example.net:8443,,,compat
+# Test an origin server directly, bypassing a CDN, with the real hostname as SNI:
+https://www.example.org,,203.0.113.10,hardened

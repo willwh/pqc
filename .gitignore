@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+*.retry
+# local inventories and scan output
+inventory/*
+!inventory/example.yml
+results*.csv
+results*.json
